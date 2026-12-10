@@ -1,7 +1,9 @@
+// Part of Quine Linux. See GUIDELINES.md in the quine-linux repo for conventions.
 package main
 
 import (
 	"context"
+	"strings"
 
 	"dagger/quintodrome/internal/dagger"
 )
@@ -130,25 +132,115 @@ func jsContainer() *dagger.Container {
 	return dag.Container().From("node:24")
 }
 
-// BuildDesktopWindows builds the Windows desktop app (.exe/.msi) inside a
-// Windows container.
+// BuildDesktopWindows cross-compiles the Windows desktop app from a Linux
+// container — no Windows host or Windows container needed. Per
+// quine-linux/GUIDELINES.md §5, this replaces an earlier attempt that tried
+// to run an actual Windows container (BuildKit's Windows container support
+// requires the Dagger engine itself to run on a Windows host, which this
+// repo's CI doesn't have — that approach was never wired up and never ran).
 //
-// Experimental: this requires the Dagger engine to run on a Windows host with
-// BuildKit's Windows container support enabled (the engine uses the containerd
-// worker with `platforms = ["windows/amd64"]`). Unverified end-to-end — the
-// Rust MSVC toolchain and Tauri's NSIS/WiX bundling may not behave in a
-// Windows Server Core container the way they do on a full Windows runner.
-func (m *Quintodrome) BuildDesktopWindows(ctx context.Context, src *dagger.Directory) *dagger.Directory {
-	setup := `Set-ExecutionPolicy Bypass -Scope Process -Force
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
-iex ((New-Object Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
-choco install -y nodejs-lts golang rustup.install visualstudio2022buildtools visualstudio2022-workload-vctools --no-progress`
+// The Navidrome sidecar (cgo is needed for the sqlite_fts5 tag) cross-compiles
+// via a mingw-w64 CC; the Tauri/Rust shell cross-compiles via cargo-xwin
+// against the MSVC target, which Tauri supports directly
+// (https://v2.tauri.app/distribute/windows-installer/). Only the NSIS
+// installer is produced, not the WiX MSI: Tauri's WiX step shells out to
+// Windows PE tools (candle.exe/light.exe) that cargo-xwin has no path to run
+// on Linux. tauri-winres, which embeds the icon/version info into the .exe,
+// also needs `llvm-rc` (LLVM's resource compiler, its cross-compile stand-in
+// for Windows' own rc.exe) on PATH — Debian's plain `llvm` package provides
+// an unversioned /usr/bin/llvm-rc symlink, no extra setup needed.
+//
+// Unverified end-to-end — cross-compiled GUI/Tauri bundling is inherently
+// harder to validate without a Windows host to run the result on. Review
+// the exported bundle (and ideally smoke-test it on a real Windows machine)
+// before relying on this for an actual release.
+func (m *Quintodrome) BuildDesktopWindows(ctx context.Context,
+	// +defaultPath="."
+	src *dagger.Directory,
+) (*dagger.Directory, error) {
+	const target = "x86_64-pc-windows-msvc"
 
-	return dag.Container().
-		From("mcr.microsoft.com/windows/servercore:ltsc2022").
-		WithDirectory("C:/src", src).
-		WithWorkdir("C:/src").
-		WithExec([]string{"powershell", "-NoProfile", "-Command", setup}).
-		WithExec([]string{"cmd", "/c", "npm --version && go version && rustc --version"}).
-		Directory("C:/src/desktop/src-tauri/target/release/bundle")
+	// Read desktop/rust-toolchain.toml's pinned channel via a standalone
+	// Stdout() call, rather than inline in the main build chain. The `src`
+	// argument above is mounted with noCache (it's the live host directory),
+	// which taints every container step chained after a WithDirectory(src)
+	// with the same no-cache behavior. The toolchain/cargo-xwin install
+	// below is a multi-minute step that has nothing to do with the source
+	// tree's contents, so it must be built *before* src is mounted to stay
+	// cacheable across runs — reading the channel this way lets that happen
+	// while still tracking the file instead of hardcoding its value.
+	channelOut, err := dag.Container().From("node:24").
+		WithDirectory("/repo", src).
+		WithWorkdir("/repo").
+		WithExec([]string{"sh", "-c", `grep channel desktop/rust-toolchain.toml | sed -E 's/.*"(.*)".*/\1/'`}).
+		Stdout(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rustChannel := strings.TrimSpace(channelOut)
+
+	// Toolchain setup has no dependency on `src` from here down, so it's a
+	// normal cacheable Dagger layer: apt packages, Go, and a pinned Rust
+	// toolchain + cargo-xwin stay cached across runs instead of reinstalling
+	// (including a multi-minute `cargo install cargo-xwin` compile) on
+	// every single invocation.
+	ctr := dag.Container().
+		From("node:24").
+		WithExec([]string{"sh", "-c", `set -e
+apt-get update
+apt-get install -y --no-install-recommends \
+  curl ca-certificates git build-essential pkg-config \
+  gcc-mingw-w64-x86-64 nsis clang lld llvm
+rm -rf /var/lib/apt/lists/*
+`}).
+		WithExec([]string{"sh", "-c", "curl -fsSL https://go.dev/dl/go1.26.0.linux-amd64.tar.gz | tar -C /usr/local -xz"}).
+		WithEnvVariable("HOME", "/root").
+		WithEnvVariable("RUSTUP_HOME", "/root/.rustup").
+		WithEnvVariable("CARGO_HOME", "/root/.cargo").
+		WithEnvVariable("PATH", "/root/.cargo/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin").
+		// Install rustup with no default toolchain, then install and pin the
+		// exact channel desktop/rust-toolchain.toml specifies. This matters
+		// because the Tauri build below runs from inside desktop/, where
+		// rustup auto-selects that toolchain-file channel rather than
+		// whatever default toolchain was installed — installing only a
+		// "stable" toolchain and adding the target to *that* (an earlier
+		// version of this function did exactly that) leaves the actual
+		// channel used without the target, and cargo-xwin fails with
+		// "Target ... is not installed" despite rustup reporting it
+		// installed for the (wrong, unused) stable toolchain.
+		WithExec([]string{"sh", "-c", "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none"}).
+		WithExec([]string{"rustup", "toolchain", "install", rustChannel, "--target", target}).
+		WithExec([]string{"rustup", "default", rustChannel}).
+		WithExec([]string{"cargo", "install", "--locked", "cargo-xwin"})
+
+	ctr = ctr.
+		WithDirectory("/repo", src).
+		WithWorkdir("/repo/ui").
+		WithExec([]string{"npm", "ci", "--ignore-scripts"}).
+		WithExec([]string{"npm", "run", "build"}).
+		WithWorkdir("/repo").
+		// Scoped to this one command (via sh -c) rather than WithEnvVariable,
+		// so CC/GOOS/GOARCH don't leak into the later cargo-xwin/npx build.
+		WithExec([]string{"sh", "-c", "CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC=x86_64-w64-mingw32-gcc go build -tags netgo,sqlite_fts5 -o navidrome.exe"}).
+		WithExec([]string{"mkdir", "-p", "desktop/src-tauri/binaries"}).
+		WithExec([]string{"cp", "navidrome.exe", "desktop/src-tauri/binaries/navidrome-" + target + ".exe"})
+
+	built := ctr.
+		WithWorkdir("/repo/desktop").
+		WithExec([]string{
+			// Pinned to 2.11.5, not the floating "@2": the 2.12.x CLI's
+			// bundled NSIS template references a Win\RestartManager.nsh
+			// macro that the nsis_tauri_utils v0.5.3 plugin pack it
+			// downloads doesn't provide (an upstream tauri-apps/tauri
+			// regression), which fails `makensis` with "could not find
+			// Win\RestartManager.nsh". This only affects the NSIS/Windows
+			// leg, not the native macOS build elsewhere in desktop.yml
+			// (macOS packaging doesn't go through NSIS).
+			"npx", "--yes", "@tauri-apps/cli@2.11.5", "build",
+			"--runner", "cargo-xwin",
+			"--target", target,
+			"--bundles", "nsis",
+		})
+
+	return built.Directory("/repo/desktop/src-tauri/target/" + target + "/release/bundle/nsis"), nil
 }

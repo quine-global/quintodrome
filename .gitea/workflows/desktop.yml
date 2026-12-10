@@ -1,8 +1,17 @@
 name: Desktop Release
 
 # Builds the Quintodrome desktop app (Tauri) for macOS (.app/.dmg) and
-# Windows (.exe/.msi), bundling the Navidrome server as a sidecar, and
-# attaches the artifacts to the Gitea release on `v*` tags.
+# Windows (.exe), bundling the Navidrome server as a sidecar, and attaches
+# the artifacts to the Gitea release on `v*` tags.
+#
+# Per quine-linux/GUIDELINES.md §5: macOS needs a real native runner
+# (codesigning/notarization require Apple's own tooling and credentials,
+# a structural constraint, not a container-engine gap), but the Windows leg
+# cross-compiles cleanly from a Linux container, so it goes through Dagger
+# instead of a native windows-latest runner (see build-desktop-windows
+# below and .dagger/main.go's BuildDesktopWindows). That Dagger function is
+# unverified end-to-end — review its output carefully, especially around a
+# release.
 #
 # Note: artifacts are unsigned (no Apple/Windows code-signing certs), so users
 # will hit Gatekeeper/SmartScreen prompts.
@@ -27,8 +36,6 @@ jobs:
             target: aarch64-apple-darwin
           - os: macos-13 # Intel runner
             target: x86_64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -53,20 +60,6 @@ jobs:
         with:
           workspaces: desktop/src-tauri
 
-      # Navidrome's sqlite_fts5 tag needs CGO, so on Windows we need a gcc.
-      - name: Setup Windows CGO (mingw)
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          install: mingw-w64-x86_64-gcc
-          update: false
-
-      - name: Add mingw to PATH
-        if: runner.os == 'Windows'
-        shell: bash
-        run: echo "C:/msys64/mingw64/bin" >> $GITHUB_PATH
-
       - name: Build Navidrome web UI
         shell: bash
         run: |
@@ -87,26 +80,15 @@ jobs:
             GIT_TAG="dev"
           fi
 
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            export CGO_ENABLED=1
-            OUTPUT="navidrome.exe"
-          else
-            OUTPUT="navidrome"
-          fi
-
           go build \
             -ldflags="-X github.com/navidrome/navidrome/consts.gitSha=$GIT_SHA -X github.com/navidrome/navidrome/consts.gitTag=$GIT_TAG" \
             -tags=netgo,sqlite_fts5 \
-            -o "$OUTPUT"
+            -o navidrome
 
           # Stage the sidecar under the target-triple name tauri expects.
           mkdir -p desktop/src-tauri/binaries
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            cp navidrome.exe "desktop/src-tauri/binaries/navidrome-${{ matrix.target }}.exe"
-          else
-            cp navidrome "desktop/src-tauri/binaries/navidrome-${{ matrix.target }}"
-            chmod +x "desktop/src-tauri/binaries/navidrome-${{ matrix.target }}"
-          fi
+          cp navidrome "desktop/src-tauri/binaries/navidrome-${{ matrix.target }}"
+          chmod +x "desktop/src-tauri/binaries/navidrome-${{ matrix.target }}"
 
       - name: Build Tauri app
         shell: bash
@@ -124,16 +106,6 @@ jobs:
           cp "$BUNDLE"/dmg/*.dmg dist/ 2>/dev/null || true
           ls -la dist
 
-      - name: Collect artifacts (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          mkdir -p dist
-          BUNDLE=desktop/src-tauri/target/release/bundle
-          cp "$BUNDLE"/nsis/*.exe dist/ 2>/dev/null || true
-          cp "$BUNDLE"/msi/*.msi dist/ 2>/dev/null || true
-          ls -la dist
-
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -141,9 +113,30 @@ jobs:
           path: dist/*
           retention-days: 7
 
+  build-desktop-windows:
+    name: Build desktop (Windows, cross-compiled via Dagger)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Dagger CLI
+        run: |
+          curl -fsSL https://dl.dagger.io/dagger/install.sh | BIN_DIR="$HOME/.local/bin" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build and export Windows bundle
+        run: dagger call build-desktop-windows export --path=dist
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-x86_64-pc-windows-msvc
+          path: dist/*
+          retention-days: 7
+
   release:
     name: Publish Gitea release
-    needs: build-desktop
+    needs: [build-desktop, build-desktop-windows]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
